@@ -175,8 +175,8 @@ class FieldExtractor:
                     line_clean = re.sub(r'\s+([a-z])\s+', r'\1', line_clean)
                     line_clean = re.sub(r'ū', 'ij', line_clean)
                     
-                    # Check if name has corrupted characters (�)
-                    if '�' in line_clean or '\ufffd' in line_clean:
+                    # Check if name has corrupted characters ()
+                    if '' in line_clean or '\ufffd' in line_clean:
                         self.log(f"⚠ Corrupted English name detected in PDF: {line_clean}")
                         name_en = ''  # Force OCR extraction
                     else:
@@ -265,13 +265,11 @@ class FieldExtractor:
                     preprocessing_methods.append(('Denoised', thresh_denoised))
                     
                     for method_name, processed_img in preprocessing_methods:
-                        # Use English-only OCR first (Amharic traineddata may not be available)
-                        text_ocr = pytesseract.image_to_string(processed_img, lang='eng', config='--psm 6 --oem 1')
+                        # Use standard OCR config - fast and effective
+                        text_ocr = pytesseract.image_to_string(processed_img, lang='eng', config='--psm 6')
                         
-                        print(text_ocr)
                         if not name_en:
                             # Look for person name pattern (3 capitalized words, not common header words)
-                            # Avoid matching "Ethiopian Digital ID Card" etc.
                             lines_ocr = text_ocr.split('\n')
                             for line in lines_ocr:
                                 # Skip lines with common header words
@@ -288,10 +286,8 @@ class FieldExtractor:
                                 break
                         
                         if not name_am:
-                            # Try to extract Amharic text (without requiring amh traineddata)
-                            # Look for Amharic Unicode characters
+                            # Try to extract Amharic text
                             am_parts = re.findall(PATTERNS['amharic_text'], text_ocr)
-                            # Filter out single characters and short words
                             am_parts = [part for part in am_parts if len(part) >= 2]
                             if len(am_parts) >= 3:
                                 name_am = ' '.join(am_parts[:3])
@@ -305,6 +301,7 @@ class FieldExtractor:
                         
                 except Exception as e:
                     self.log(f"⚠ OCR failed on image {idx}: {e}")
+        
         
         # Try proximity search again if we now have English name from OCR but no Amharic name
         if not name_am and name_en:
@@ -736,55 +733,69 @@ class FieldExtractor:
         
         return address_am, address_en
     
-    def extract_fin(self, text, images=None):
-        """Extract FIN number"""
-        self.log("--- Extracting FIN ---")
+    def extract_fin(self, text, images=None, phone='', id_number=''):
+        """Extract FIN number - 12 digits, avoid phone/ID contamination"""
+        self.log("--- Extracting FIN number ---")
         
-        fin = ''
+        # Clean phone and ID for comparison
+        clean_phone = ''.join(filter(str.isdigit, phone)) if phone else ''
+        clean_id = ''.join(filter(str.isdigit, id_number)) if id_number else ''
         
-        # Try patterns in text - prioritize patterns with "FIN" keyword
-        for pattern in PATTERNS['fin']:
-            # Only use patterns that explicitly have "FIN" in them to avoid matching phone numbers
-            if 'FIN' not in pattern:
-                continue
+        def is_valid_fin(num):
+            """Check if a number is a valid FIN (not phone/ID/date)"""
+            if not num or len(num) != 12:
+                return False
+            if clean_phone and num == clean_phone:
+                return False
+            if clean_id and num in clean_id:
+                return False
+            # Skip if it looks like a date (starts with 19xx, 20xx)
+            if num.startswith(('19', '20')):
+                return False
+            return True
+        
+        # Find all 12-digit numbers in text, skip dates
+        all_12_digit = re.findall(r'\d{12}', text)
+        for num in all_12_digit:
+            if is_valid_fin(num):
+                self.log(f"✓ Found FIN in PDF text: {num}")
+                return num
+        
+        # Try OCR on images - use only reliable extraction methods
+        if images:
+            for idx, img_path in enumerate(images):
+                try:
+                    import pytesseract
+                    img = cv2.imread(img_path)
+                    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    
+                    # Try digits-only OCR for best FIN extraction
+                    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 1))
+                    processed = cv2.dilate(thresh, kernel, iterations=1)
+                    text_ocr = pytesseract.image_to_string(processed, config='--psm 6 digits')
+                    ocr_numbers = re.findall(r'\d+', text_ocr)
+                    
+                    # Strategy 1: Exact 12-digit match - most reliable
+                    for num in ocr_numbers:
+                        if is_valid_fin(num):
+                            self.log(f"✓ Found FIN: {num}")
+                            return num
+                    
+                    # Strategy 2: Three consecutive 4-digit numbers - also very reliable
+                    four_digit_nums = [n for n in ocr_numbers if len(n) == 4]
+                    if len(four_digit_nums) >= 3:
+                        for i in range(len(four_digit_nums) - 2):
+                            combined = four_digit_nums[i] + four_digit_nums[i+1] + four_digit_nums[i+2]
+                            if is_valid_fin(combined):
+                                self.log(f"✓ Found FIN (4+4+4): {combined}")
+                                return combined
                 
-            match = re.search(pattern, text)
-            if match:
-                fin_digits = match.group(1) + match.group(2) + match.group(3)
-                fin = f"FIN {fin_digits[:4]} {fin_digits[4:8]} {fin_digits[8:12]}"
-                self.log(f"✓ Found FIN: {fin}")
-                return fin
+                except Exception as e:
+                    self.log(f"⚠ OCR failed on image {idx}: {e}")
         
-        # Try OCR on images (especially image 3)
-        if images and len(images) >= 4:
-            try:
-                import pytesseract
-                fin_img = cv2.imread(images[3])
-                fin_gray = cv2.cvtColor(fin_img, cv2.COLOR_BGR2GRAY)
-                fin_gray = cv2.threshold(fin_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
-                fin_text = pytesseract.image_to_string(fin_gray, config='--psm 6')
-                
-                # Print the extracted text for debugging
-                print(f"\n=== FIN OCR Text from Image 3 ===")
-                print(fin_text)
-                print("=" * 40 + "\n")
-                
-                fin_text_clean = fin_text.replace('\n', ' ').replace('\r', ' ')
-                for pattern in PATTERNS['fin']:
-                    match = re.search(pattern, fin_text_clean)
-                    if match:
-                        if 'FIN' in pattern:
-                            fin_digits = match.group(1) + match.group(2) + match.group(3)
-                        else:
-                            fin_digits = match.group(1) + match.group(2) + match.group(3)
-                        fin = f"FIN {fin_digits[:4]} {fin_digits[4:8]} {fin_digits[8:12]}"
-                        self.log(f"✓ Found FIN in image 3: {fin}")
-                        return fin
-            except Exception as e:
-                self.log(f"⚠ FIN OCR failed: {e}")
-        
-        self.log("✗ FIN not found")
-        return fin
+        self.log("✗ FIN number not found")
+        return ''
     
     def extract_nationality(self, text):
         """Extract nationality in both languages"""
@@ -810,13 +821,12 @@ class FieldExtractor:
     def generate_sn_from_fin(self, fin):
         """Generate SN from FIN (last 7 digits)"""
         if fin:
-            fin_digits = ''.join(filter(str.isdigit, fin))
-            if len(fin_digits) >= 7:
-                sn = fin_digits[-7:]
+            if len(fin) >= 7:
+                sn = fin[-7:]
                 self.log(f"✓ Generated SN from FIN: {sn}")
                 return sn
             else:
-                sn = fin_digits.zfill(7)
+                sn = fin.zfill(7)
                 self.log(f"✓ Generated SN (padded): {sn}")
                 return sn
         

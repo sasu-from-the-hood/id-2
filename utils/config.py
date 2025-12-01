@@ -80,8 +80,8 @@ PATTERNS = {
     'date_yyyymmdd': r'\d{4}/\d{2}/\d{2}',
     'date_with_month': r'\d{4}/[A-Za-z]{3,4}/\d{1,2}',
     'fin': [
-        r'FIN[^\d]*(\d{4})[^\d]*(\d{4})[^\d]*(\d{4})[^\d]*(\d{4})',
-        r'(\d{4})[^\d]*(\d{4})[^\d]*(\d{4})[^\d]*(\d{4})'
+        r'\d{4}\s*\d{4}\s*\d{4}',
+        r'\d{12}'
     ],
     'sex_amharic': r'(እ?ሴት|ሴት|ወንድ)',
     'sex_english': r'\b(Female|female|Male|male|F|M)\b',

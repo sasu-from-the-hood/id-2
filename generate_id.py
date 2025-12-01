@@ -386,7 +386,17 @@ class EthiopianIDGenerator:
         # Draw FIN
         cfg = self.back_config['fin']
         font = self._load_font(cfg['font'], cfg['size'])
-        draw.text((cfg['x'], cfg['y']), f"{data.get('fin', '')}", font=font, fill=cfg['color'])
+        fin_value = data.get('fin', '')
+        print(f"DEBUG: Drawing FIN on card: '{fin_value}'")
+        if fin_value:
+            # Format FIN for display: FIN 1234 5678 9012
+            if len(fin_value) == 12 and fin_value.isdigit():
+                formatted_fin = f"FIN {fin_value[:4]} {fin_value[4:8]} {fin_value[8:12]}"
+            else:
+                formatted_fin = fin_value  # Use as-is if already formatted or invalid
+            draw.text((cfg['x'], cfg['y']), formatted_fin, font=font, fill=cfg['color'])
+        else:
+            print("DEBUG: FIN is empty, not drawing on card")
         
         img.save(output_path, format="PNG", dpi=(300, 300))
         print(f"✓ Back card: {output_path}")
@@ -479,20 +489,16 @@ def extract_from_pdf(pdf_path, strict_mode=False):
         data['nationality_am'] = nationality_am
         data['nationality'] = nationality_en
         
-        # Extract FIN
-        data['fin'] = extractor.extract_fin(text, saved_images)
+        # Extract FIN (pass phone and ID to prevent contamination)
+        # Debug: Show full text for FIN analysis
+        print("\n=== DEBUG: PDF Text for FIN ===\n")
+        print(text)
+        print("\n=== END PDF Text ===\n")
+        data['fin'] = extractor.extract_fin(text, saved_images, data.get('phone', ''), data.get('id_number', ''))
         
-        # If FIN not found, generate from ID number
-        if not data['fin'] and data.get('id_number'):
-            id_num = data['id_number']
-            digits = ''.join(filter(str.isdigit, id_num))
-            if len(digits) >= 12:
-                fin_digits = digits[:12]
-                data['fin'] = f"FIN {fin_digits[:4]} {fin_digits[4:8]} {fin_digits[8:12]}"
-                extractor.log(f"✓ Generated FIN from ID: {data['fin']}")
-        
-        # Generate SN from FIN
-        data['sn'] = extractor.generate_sn_from_fin(data.get('fin', ''))
+        # Generate SN from FIN (extract digits only)
+        fin_digits = ''.join(filter(str.isdigit, data.get('fin', '')))
+        data['sn'] = extractor.generate_sn_from_fin(fin_digits)
     
     doc.close()
     
