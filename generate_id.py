@@ -13,6 +13,9 @@ from barcode.writer import ImageWriter
 # Import from utils package
 from utils import FieldValidator, ValidationError, FieldExtractor
 
+# Global cached rembg session (load once, reuse for all PDFs - major performance improvement)
+_rembg_session = None
+
 # Fix pyzbar DLL loading for PyInstaller
 if hasattr(sys, '_MEIPASS'):
     # Running in PyInstaller bundle
@@ -76,8 +79,8 @@ class EthiopianIDGenerator:
             'sex': {'x': 520, 'y': 470, 'font': 'NotoSans-Bold.ttf', 'size': 34, 'color': (0, 0, 0)},
             'expiry_ec': {'x': 520, 'y': 555, 'font': 'NotoSans-Bold.ttf', 'size': 34, 'color': (0, 0, 0)},
             'expiry_gc': {'x': 520, 'y': 550, 'font': 'NotoSans-Bold.ttf', 'size': 34, 'color': (0, 0, 0)},
-            'id_number': {'x': 620, 'y': 620, 'font': 'NotoSans-Bold.ttf', 'size': 26, 'color': (0, 0, 0)},
-            'barcode': {'x': 580, 'y': 650, 'w': 350, 'h': 80},
+            'id_number': {'x': 620, 'y': 638, 'font': 'NotoSans-Bold.ttf', 'size': 26, 'color': (0, 0, 0)},
+            'barcode': {'x': 580, 'y': 668, 'w': 350, 'h': 80},
             'issue_date_gc': {'x': 25, 'y': 20, 'font': 'NotoSans-Bold.ttf', 'size': 24, 'color': (0, 0, 0)},
             'issue_date_ec': {'x': 25, 'y': 340,'font': 'NotoSans-Bold.ttf', 'size': 24, 'color': (0, 0, 0)}
         }
@@ -88,7 +91,7 @@ class EthiopianIDGenerator:
             'nationality': {'x': 50, 'y': 210, 'font': 'NotoSans-Bold.ttf', 'size': 27, 'color': (0, 0, 0)},
             'address': {'x': 50, 'y': 290, 'font': 'NotoSans-Bold.ttf', 'size': 29, 'color':  (0, 0, 0)},
             'fin': {'x': 132, 'y': 655, 'font': 'NotoSans-Regular.ttf', 'size': 27, 'color': (0, 0, 0)},
-            'sn': {'x': 1050, 'y': 720, 'font': 'NotoSans-Regular.ttf', 'size': 28, 'color': (0, 0, 0)}
+            'sn': {'x': 1080, 'y': 710, 'font': 'NotoSans-Regular.ttf', 'size': 28, 'color': (0, 0, 0)}
         }
     
     def _load_font(self, font_name, size):
@@ -137,24 +140,33 @@ class EthiopianIDGenerator:
         img = Image.open(template_path).convert("RGB")
         draw = ImageDraw.Draw(img)
         
-        # Paste main photo
+        # Paste main photo with transparency support
         cfg = self.front_config['main_photo']
-        photo = Image.open(photo_path).convert("L").convert("RGB")
-        photo = photo.resize((cfg['w'], cfg['h']))
-        img.paste(photo, (cfg['x'], cfg['y']))
+        photo = None
+        if os.path.exists(photo_path):
+            photo = Image.open(photo_path)
+            # Keep original mode if it has transparency, otherwise convert to RGB
+            if photo.mode != 'RGBA':
+                photo = photo.convert('RGB')
+            photo = photo.resize((cfg['w'], cfg['h']), Image.LANCZOS)
+            if photo.mode == 'RGBA':
+                img.paste(photo, (cfg['x'], cfg['y']), photo)
+            else:
+                img.paste(photo, (cfg['x'], cfg['y']))
+        else:
+            print(f"Warning: Photo file not found: {photo_path}")
         
-        # Paste small photo with transparent edges
-        cfg = self.front_config['small_photo']
-        small_photo = photo.resize((cfg['w'], cfg['h']))
-        # Create alpha mask with transparent edges
-        mask = Image.new('L', (cfg['w'], cfg['h']), 255)
-        mask_draw = ImageDraw.Draw(mask)
-        # Create gradient fade on edges
-        for i in range(20):
-            alpha = int(255 * (i / 20))
-            mask_draw.rectangle([i, i, cfg['w']-i-1, cfg['h']-i-1], outline=alpha)
-        small_photo.putalpha(mask)
-        img.paste(small_photo, (cfg['x'], cfg['y']), small_photo)
+        # Paste small photo with same transparency as main photo
+        if photo:
+            cfg = self.front_config['small_photo']
+            small_photo = photo.resize((cfg['w'], cfg['h']))
+            
+            # Use same transparency as main photo
+            if photo.mode == 'RGBA':
+                img.paste(small_photo, (cfg['x'], cfg['y']), small_photo)
+            else:
+                img.paste(small_photo, (cfg['x'], cfg['y']))
+
         
         # Draw name (bilingual stacked)
         name_am = data.get('name_am', '')
@@ -173,9 +185,9 @@ class EthiopianIDGenerator:
         sex_pos = (self.front_config['sex']['x'], self.front_config['sex']['y'])
         self._draw_am_en_inline(draw, sex_am, sex_en, sex_pos)
 
-        # Draw Expiry as: expiry_ec | expiry_gc
+        # Draw Expiry as: expiry_ec | expiry_gc (fix OCR errors in display)
         exp_ec = data.get('expiry_ec', '')
-        exp_gc = data.get('expiry_gc', '')
+        exp_gc = data.get('expiry_gc', '').replace('Now', 'Nov').replace('0ct', 'Oct').replace('O0ct', 'Oct')
         exp_pos = (self.front_config['expiry_ec']['x'], self.front_config['expiry_ec']['y'])
         self._draw_am_en_inline(draw, exp_ec, exp_gc, exp_pos, use_am_font=False)
 
@@ -219,7 +231,7 @@ class EthiopianIDGenerator:
         img.paste(barcode_img, (cfg['x'], cfg['y']))
         os.remove('temp_barcode_front.png')
         
-        img.save(output_path, format="PNG", dpi=(300, 300))
+        img.save(output_path, format="TIFF", dpi=(300, 300))
         print(f"✓ Front card: {output_path}")
     
     def generate_back(self, template_path, qr_data, data, output_path):
@@ -398,7 +410,7 @@ class EthiopianIDGenerator:
         else:
             print("DEBUG: FIN is empty, not drawing on card")
         
-        img.save(output_path, format="PNG", dpi=(300, 300))
+        img.save(output_path, format="TIFF", dpi=(300, 300))
         print(f"✓ Back card: {output_path}")
 
 def extract_from_pdf(pdf_path, strict_mode=False):
@@ -418,6 +430,11 @@ def extract_from_pdf(pdf_path, strict_mode=False):
     print("\n" + "="*60)
     print("EXTRACTING DATA FROM PDF WITH VALIDATION")
     print("="*60)
+    
+    # Create unique identifier for this PDF
+    import time
+    pdf_basename = os.path.splitext(os.path.basename(pdf_path))[0]
+    unique_id = f"{pdf_basename}_{int(time.time() * 1000)}"
     
     doc = fitz.open(pdf_path)
     data = {}
@@ -447,11 +464,88 @@ def extract_from_pdf(pdf_path, strict_mode=False):
             saved_images.append(img_path)
             print(f"  ✓ Saved image {idx}: {img_path}")
         
-        # Save person's photo (first image)
+        
+        # Process images directly without creating preview files (performance optimization)
         if saved_images:
-            photo = cv2.imread(saved_images[0])
-            cv2.imwrite("extracted_photo.jpg", photo)
-            print(f"  ✓ Person photo: {saved_images[0]}")
+            
+            # Use image 2 and manually crop the person photo region
+            if len(saved_images) >= 3:
+                full_img = cv2.imread(saved_images[2])
+                h, w = full_img.shape[:2]
+                print(f"\n  Using image 2: {w}x{h}")
+                
+                # Manual crop coordinates - final precision trimming
+                # Remove 3px from left/right, 4px from bottom
+                crop_coords = {
+                    'x': int(w * 0.1) + 200 + 80 + 15 + 15 + 8 + 5 + 3 + 2 + 3,  # Move right 3px more
+                    'y': int(h * 0.2) - 300 + 30 + 20 + 10 + 8 + 10 + 6 + 3, # Keep same y
+                    'w': int(w * 0.4) + 5 + 8 + 10 + 15 + 15 + 30 - 10 - 3 - 4 - 6, # Remove 6px total (3px each side)
+                    'h': int(h * 0.4) - 60 - 40 - 20 - 16 - 10 - 5 - 6 - 6 - 4  # Remove 4px more from bottom
+                }
+                
+                print(f"  Cropping region: x={crop_coords['x']}, y={crop_coords['y']}, w={crop_coords['w']}, h={crop_coords['h']}")
+                
+                # Crop the person photo
+                x, y, crop_w, crop_h = crop_coords['x'], crop_coords['y'], crop_coords['w'], crop_coords['h']
+                photo = full_img[y:y+crop_h, x:x+crop_w]
+                
+                # Save cropped photo for verification
+                cv2.imwrite("manual_crop_photo.jpg", photo)
+                print(f"  Saved cropped photo as: manual_crop_photo.jpg")
+                print(f"  *** CHECK manual_crop_photo.jpg - if it's not the person, tell me new coordinates ***")
+            else:
+                photo = cv2.imread(saved_images[0])
+                print(f"\n  Fallback: using image 0...")
+            
+            # AI-powered background removal - clean person extraction
+            try:
+                from rembg import remove, new_session
+                from PIL import Image as PILImage
+                
+                # Convert OpenCV image (BGR) to PIL (RGB) 
+                photo_rgb = cv2.cvtColor(photo, cv2.COLOR_BGR2RGB)
+                pil_input = PILImage.fromarray(photo_rgb)
+                
+                print(f"  ⏳ Removing background...")
+                
+                # Use cached session for performance (load model once, reuse)
+                global _rembg_session
+                if _rembg_session is None:
+                    print(f"  ⏳ Loading background removal model (first time only)...")
+                    _rembg_session = new_session("u2net_human_seg")
+                
+                pil_output = remove(pil_input, session=_rembg_session)
+                
+                # Save as PNG with transparency using unique filename
+                photo_filename = f"extracted_photo_{unique_id}.png"
+                
+                if pil_output is not None and isinstance(photo_filename, str):
+                    pil_output.save(photo_filename)
+                    data['_photo_path'] = photo_filename
+                    print(f"  ✓ Person photo saved: {photo_filename}")
+                else:
+                    print(f"  ✗ Background removal failed, saving original")
+                    photo_filename = f"extracted_photo_{unique_id}.png"
+                    pil_input.save(photo_filename)
+                    data['_photo_path'] = photo_filename
+                    
+            except Exception as e:
+                print(f"  ✗ Background removal error: {e}")
+                print(f"  Saving original photo without background removal")
+                try:
+                    from PIL import Image as PILImage
+                    photo_rgb = cv2.cvtColor(photo, cv2.COLOR_BGR2RGB)
+                    photo_filename = f"extracted_photo_{unique_id}.png"
+                    PILImage.fromarray(photo_rgb).save(photo_filename)
+                    data['_photo_path'] = photo_filename
+                    print(f"  ✓ Original photo saved: {photo_filename}")
+                except Exception as save_error:
+                    print(f"  ✗ Failed to save photo: {save_error}")
+                    data['_photo_path'] = 'extracted_photo.png'
+            print(f"  Check 'manual_crop_photo.jpg' to see the cropped region")
+            print(f"\n*** TO USE A DIFFERENT IMAGE: ***")
+            print(f"*** 1. Check the preview_image_X files created above ***")
+            print(f"*** 2. Tell me which image number you want to use ***")
         
         # Extract all fields using comprehensive strategies
         print("\n" + "="*60)
@@ -528,6 +622,13 @@ def extract_from_pdf(pdf_path, strict_mode=False):
         print(f"\n❌ VALIDATION FAILED: {error_msg}\n")
         raise ValidationError(error_msg, missing_fields)
     
+    # Ensure photo path is always set as filename only
+    if '_photo_path' not in data or not data['_photo_path']:
+        data['_photo_path'] = f"extracted_photo_{unique_id}.png"
+    else:
+        # Ensure it's just filename, not full path
+        data['_photo_path'] = os.path.basename(data['_photo_path'])
+    
     return data
 
 if __name__ == "__main__":
@@ -536,9 +637,9 @@ if __name__ == "__main__":
     
     gen.generate_front(
         "data/photo_2025-11-11_21-48-06.jpg",
-        "extracted_photo.jpg",
+        "extracted_photo.png",
         data,
-        "final_front.png"
+        "final_front.tiff"
     )
     
     qr_data = f"ID:{data['id_number']},Name:{data['name_en']},DOB:{data['dob']}"
@@ -546,5 +647,5 @@ if __name__ == "__main__":
         "data/photo_2025-11-11_21-47-57.jpg",
         qr_data,
         data,
-        "final_back.png"
+        "final_back.tiff"
     )

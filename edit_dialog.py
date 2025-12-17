@@ -161,7 +161,10 @@ class EditDialog:
             front_template = get_resource_path("data/photo_2025-11-11_21-48-06.jpg")
             back_template = get_resource_path("data/photo_2025-11-11_21-47-57.jpg")
             
-            photo_path = "extracted_photo.jpg" if os.path.exists("extracted_photo.jpg") else None
+            # Use the unique photo path from the original data
+            photo_path = self.data.get('_photo_path', 'extracted_photo.png')
+            if not photo_path or not os.path.exists(photo_path):
+                photo_path = 'extracted_photo.png'
             
             gen.generate_front(front_template, photo_path, self.data, front_path)
             qr_data = f"ID:{self.data['id_number']},Name:{self.data['name_en']},DOB:{self.data['dob']}"

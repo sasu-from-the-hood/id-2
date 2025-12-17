@@ -33,6 +33,51 @@ class FieldExtractor:
         print(f"  {message}")
         self.extraction_log.append(message)
     
+    def fix_date_ocr_errors(self, date_str):
+        """Fix common OCR errors in dates"""
+        if not date_str:
+            return date_str
+        
+        # Fix month name OCR errors - order matters! Longer patterns first
+        month_fixes = [
+            ('O0ct', 'Oct'),  # Must come before '0ct'
+            ('0ct', 'Oct'),
+            ('Oet', 'Oct'),
+            ('Now', 'Nov'),
+            ('now', 'Nov'),
+            ('NOw', 'Nov'),
+            ('N0w', 'Nov'),
+            ('Det', 'Dec'),
+            ('Dee', 'Dec'),
+            ('Oec', 'Dec'),
+            ('Jen', 'Jan'),
+            ('Jau', 'Jan'),
+            ('Feh', 'Feb'),
+            ('Mer', 'Mar'),
+            ('Nar', 'Mar'),
+            ('Mey', 'May'),
+            ('Juu', 'Jun'),
+            ('Ju1', 'Jul'),
+            ('Jui', 'Jul'),
+            ('Aug', 'Aug'),
+            ('Aup', 'Aug'),
+            ('Sop', 'Sep'),
+            ('Scp', 'Sep'),
+            ('Sap', 'Sep'),
+        ]
+        
+        for wrong, correct in month_fixes:
+            date_str = date_str.replace(wrong, correct)
+        
+        # Fix year OCR errors - specifically 2083/208X → 2033/203X
+        # Match patterns like 2083, 2084, 2085, etc. and convert to 203X
+        date_str = re.sub(r'\b208([0-9])\b', r'203\1', date_str)
+        
+        # Also fix 20B3 → 2033 (B can be misread as 8)
+        date_str = re.sub(r'\b20B([0-9])\b', r'203\1', date_str)
+        
+        return date_str
+    
     def extract_phone(self, text, images=None):
         """Extract phone number using multiple patterns"""
         self.log("--- Extracting phone number ---")
@@ -56,7 +101,7 @@ class FieldExtractor:
                 self.log(f"✓ Found phone in text: {clean_num}")
                 return clean_num
         
-        # Try OCR on all images if not found in PDF
+        # Try OCR on all images if not found in PDF (optimized: single fast method)
         if images:
             self.log("Attempting OCR extraction for phone number...")
             for idx, img_path in enumerate(images):
@@ -64,54 +109,35 @@ class FieldExtractor:
                     import pytesseract
                     img = cv2.imread(img_path)
                     
-                    # Try multiple preprocessing methods
-                    preprocessing_methods = []
+                    # Resize large images first for faster OCR
+                    h, w = img.shape[:2]
+                    if w > 1200:
+                        scale = 1200 / w
+                        img = cv2.resize(img, None, fx=scale, fy=scale)
                     
-                    # Method 1: Grayscale + Binary threshold
+                    # Fast single-pass preprocessing (OTSU is fast and effective)
                     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
                     _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                    preprocessing_methods.append(('Binary Threshold', thresh))
                     
-                    # Method 2: Adaptive threshold
-                    adaptive = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
-                    preprocessing_methods.append(('Adaptive Threshold', adaptive))
+                    # Single OCR call with digits config
+                    text_ocr = pytesseract.image_to_string(thresh, config='--psm 6 -c tessedit_char_whitelist=0123456789+-')
                     
-                    # Method 3: Inverted (for white text on dark background)
-                    inverted = cv2.bitwise_not(thresh)
-                    preprocessing_methods.append(('Inverted', inverted))
+                    # Try pattern matching
+                    for pattern in PATTERNS['phone']:
+                        match = re.search(pattern, text_ocr)
+                        if match:
+                            phone = match.group().replace('+251', '0').replace('251', '0').replace(' ', '').replace('-', '').replace('_', '')
+                            if (phone.startswith('09') or phone.startswith('07')) and len(phone) == 10:
+                                self.log(f"✓ Found phone in image {idx}: {phone}")
+                                return phone
                     
-                    for method_name, processed_img in preprocessing_methods:
-                        # Use digits-only OCR config for better number recognition
-                        text_ocr = pytesseract.image_to_string(processed_img, config='--psm 6 digits')
-                        
-                        # Try pattern matching first
-                        for pattern in PATTERNS['phone']:
-                            match = re.search(pattern, text_ocr)
-                            if match:
-                                phone = match.group().replace('+251', '0').replace('251', '0').replace(' ', '').replace('-', '').replace('_', '')
-                                # Accept both 09 and 07 prefixes
-                                if (phone.startswith('09') or phone.startswith('07')) and len(phone) == 10:
-                                    self.log(f"✓ Found phone in image {idx} using {method_name}: {phone}")
-                                    return phone
-                        
-                        # Also try finding any 10-digit number starting with 09 or 07
-                        all_nums_ocr = re.findall(r'\d+', text_ocr)
-                        for num in all_nums_ocr:
-                            clean_num = re.sub(r'\D', '', num)
-                            if len(clean_num) == 10 and (clean_num.startswith('09') or clean_num.startswith('07')):
-                                self.log(f"✓ Found phone in image {idx} using {method_name}: {clean_num}")
-                                return clean_num
-                        
-                        # Also try with regular OCR (not just digits)
-                        text_ocr = pytesseract.image_to_string(processed_img, config='--psm 6')
-                        for pattern in PATTERNS['phone']:
-                            match = re.search(pattern, text_ocr)
-                            if match:
-                                phone = match.group().replace('+251', '0').replace('251', '0').replace(' ', '').replace('-', '').replace('_', '')
-                                # Accept both 09 and 07 prefixes
-                                if (phone.startswith('09') or phone.startswith('07')) and len(phone) == 10:
-                                    self.log(f"✓ Found phone in image {idx} using {method_name}: {phone}")
-                                    return phone
+                    # Also try finding 10-digit numbers
+                    all_nums_ocr = re.findall(r'\d+', text_ocr)
+                    for num in all_nums_ocr:
+                        clean_num = re.sub(r'\D', '', num)
+                        if len(clean_num) == 10 and (clean_num.startswith('09') or clean_num.startswith('07')):
+                            self.log(f"✓ Found phone in image {idx}: {clean_num}")
+                            return clean_num
                         
                 except Exception as e:
                     self.log(f"⚠ OCR failed on image {idx}: {e}")
@@ -153,12 +179,37 @@ class FieldExtractor:
         self.log("✗ ID number not found")
         return ''
     
+    def validate_amharic_name(self, name):
+        """Check if Amharic name is valid and not header text"""
+        if not name:
+            return False
+        
+        # Terms that indicate this is header/footer text, NOT a name
+        forbidden_terms = [
+            "ዲጂታል", "መታወቂያ", "ካርድ", "ብሔራዊ", "ፕሮግራም",  # Digital, ID, Card, National, Program
+            "ኢትዮጵያ", "ፌዴራላዊ", "ሪፐብሊክ", "ዳታ", "መረጃ",      # Ethiopia, Federal, Republic, Data, Info
+            "ክፍለ", "ከተማ", "ዞን", "ወረዳ", "ክልል", "ስልክ",     # Subcity, City, Zone, Woreda, Region, Phone
+            "ዜግነት", "ፆታ", "ትውልድ", "ቀን", "አዲስ", "አበባ",     # Nationality, Sex, Birth, Date, Addis, Ababa
+            "ዜግነት", "ፆታ", "ትውልድ", "ቀን", "አዲስ", "አበባ",     # Nationality, Sex, Birth, Date, Addis, Ababa
+            "የማንነት", "መገለጫዎች", "ናቸው", "ምስክር", "ወረቀት",    # Identity, Credentials, Are, Certificate, Paper
+            "ሙሉ", "ስም", "ነዋሪዎች", "አገልግሎቶች", "አቅራቢዎች"     # Full, Name, Residents, Services, Providers
+        ]
+        
+        for term in forbidden_terms:
+            if term in name:
+                self.log(f"  ⚠ Rejected header text as name: {name}")
+                return False
+        
+        return True
+
     def extract_names(self, text, images=None):
-        """Extract both Amharic and English names"""
+        """Extract both Amharic and English names using enhanced OCR"""
         self.log("--- Extracting names ---")
         
         name_am = ''
         name_en = ''
+        fallback_name_am = ''
+        fallback_name_en = ''
         lines = text.split('\n')
         
         # Find English name near FCN/ID number
@@ -175,44 +226,69 @@ class FieldExtractor:
                     line_clean = re.sub(r'\s+([a-z])\s+', r'\1', line_clean)
                     line_clean = re.sub(r'ū', 'ij', line_clean)
                     
-                    # Check if name has corrupted characters ()
-                    if '' in line_clean or '\ufffd' in line_clean:
-                        self.log(f"⚠ Corrupted English name detected in PDF: {line_clean}")
-                        name_en = ''  # Force OCR extraction
+                    # Check for corruption and build partial name with ?
+                    cleaned_chars = []
+                    has_q_mark = False
+                    for char in line_clean:
+                        # Check for null byte, replacement char, or control characters (except space)
+                        if char == '\x00' or char == '\ufffd' or (ord(char) < 32 and char not in ' \t'):
+                            cleaned_chars.append('?')
+                            has_q_mark = True
+                        else:
+                            cleaned_chars.append(char)
+                    
+                    potential_name = "".join(cleaned_chars)
+                    
+                    if has_q_mark:
+                        self.log(f"⚠ Corrupted English name detected: {potential_name}")
+                        fallback_name_en = potential_name
+                        name_en = ''  # Keep empty to encourage OCR to try for a better result
                     else:
-                        name_en = line_clean
+                        name_en = potential_name
                         self.log(f"✓ Found English name: {name_en}")
-                    break
-        
-        # Find Amharic name (search more broadly in PDF text)
-        if name_en:
-            # First try: look IMMEDIATELY before the English name (within 2 lines)
-            for i, line in enumerate(lines):
-                print(line)
-                if name_en in line:
-                    # Look at the 2 lines immediately before the English name
+
+                    # IMMEDIATE AMHARIC SEARCH (uses line index, works even if English name is corrupted)
+                    # Look at the 2 lines immediately ABOVE the English name line (i)
                     for j in range(max(0, i-2), i):
                         amharic_parts = re.findall(PATTERNS['amharic_text'], lines[j])
-                        # Require exactly 3 words for a full name
-                        if len(amharic_parts) == 3:
-                            name_am = ' '.join(amharic_parts)
-                            self.log(f"✓ Found Amharic name near English name: {name_am}")
-                            break
-                    if name_am:
-                        break
-            
-            # Second try: expand search to 5 lines before, but still require 3 words
-            if not name_am:
-                for i, line in enumerate(lines):
-                    if name_en in line:
-                        for j in range(max(0, i-5), i):
-                            amharic_parts = re.findall(PATTERNS['amharic_text'], lines[j])
-                            if len(amharic_parts) == 3:
-                                name_am = ' '.join(amharic_parts)
-                                self.log(f"✓ Found Amharic name: {name_am}")
+                        if len(amharic_parts) >= 3:
+                            candidate = ' '.join(amharic_parts)
+                            if self.validate_amharic_name(candidate):
+                                name_am = candidate
+                                self.log(f"✓ Found Amharic name (Alignment): {name_am}")
                                 break
-                        if name_am:
-                            break
+                        elif len(amharic_parts) >= 2 and not fallback_name_am:
+                            candidate = ' '.join(amharic_parts)
+                            if self.validate_amharic_name(candidate):
+                                fallback_name_am = candidate
+                    
+                    break
+        
+
+        
+
+
+
+        
+        # INDEPENDENT AMHARIC NAME SEARCH (Moved AFTER proximity search)
+        # If no name found yet, search globally for valid 3-word Amharic names
+        if not name_am:
+             for i in range(min(50, len(lines))):
+                am_parts = re.findall(PATTERNS['amharic_text'], lines[i])
+                
+                # Check for 3-word name
+                if len(am_parts) == 3:
+                     candidate = ' '.join(am_parts)
+                     if self.validate_amharic_name(candidate):
+                        name_am = candidate
+                        self.log(f"✓ Found Amharic name (Global Search): {name_am}")
+                        break
+                
+                # Check for 2-word fallback
+                elif len(am_parts) >= 2 and not fallback_name_am:
+                     candidate = ' '.join(am_parts)
+                     if self.validate_amharic_name(candidate):
+                        fallback_name_am = candidate
         
         # Third try: search PDF text for Amharic name near the English name
         if not name_am and name_en:
@@ -229,15 +305,19 @@ class FieldExtractor:
                 nearby_amharic = re.findall(PATTERNS['amharic_text'], search_text)
                 
                 # Look for the last 3 consecutive Amharic words before the English name
-                # (the name usually appears right before the English name)
                 if len(nearby_amharic) >= 3:
-                    # Take the last 3 words
-                    name_am = ' '.join(nearby_amharic[-3:])
-                    self.log(f"✓ Found Amharic name near English name in PDF: {name_am}")
+                    candidate = ' '.join(nearby_amharic[-3:])
+                    if self.validate_amharic_name(candidate):
+                        name_am = candidate
+                        self.log(f"✓ Found Amharic name near English name in PDF: {name_am}")
+                elif len(nearby_amharic) >= 2 and not fallback_name_am:
+                    candidate = ' '.join(nearby_amharic)
+                    if self.validate_amharic_name(candidate):
+                         fallback_name_am = candidate
         
-        # Try OCR if names not found or corrupted
+        # ENHANCED OCR if names not found or corrupted
         if (not name_am or not name_en) and images:
-            self.log("Attempting OCR extraction for names...")
+            self.log("Attempting ENHANCED OCR extraction for names...")
             for idx, img_path in enumerate(images):
                 # Focus on image 2 (front card) for names
                 if idx != 2:
@@ -246,55 +326,60 @@ class FieldExtractor:
                 try:
                     import pytesseract
                     img = cv2.imread(img_path)
+                    h, w = img.shape[:2]
                     
-                    # Try multiple preprocessing methods
-                    preprocessing_methods = []
+                    # ===== STEP 1: CROP NAME REGION (ROI) =====
+                    # The name appears in the upper-middle portion of the ID card
+                    # Approximately: x=25%-85%, y=10%-30% of the card
+                    roi_x1 = int(w * 0.25)
+                    roi_x2 = int(w * 0.85)
+                    roi_y1 = int(h * 0.10)
+                    roi_y2 = int(h * 0.35)
+                    name_roi = img[roi_y1:roi_y2, roi_x1:roi_x2]
                     
-                    # Method 1: Grayscale + Binary threshold
-                    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                    preprocessing_methods.append(('Binary Threshold', thresh))
+                    self.log(f"  Name ROI cropped: {name_roi.shape[1]}x{name_roi.shape[0]}")
                     
-                    # Method 2: Adaptive threshold
-                    adaptive = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
-                    preprocessing_methods.append(('Adaptive Threshold', adaptive))
+                    # ===== OPTIMIZED: Single fast preprocessing + single OCR call =====
+                    gray = cv2.cvtColor(name_roi, cv2.COLOR_BGR2GRAY)
+                    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                    enhanced = clahe.apply(gray)
+                    _, thresh = cv2.threshold(enhanced, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
                     
-                    # Method 3: Denoised
-                    denoised = cv2.fastNlMeansDenoising(gray, None, 10, 7, 21)
-                    _, thresh_denoised = cv2.threshold(denoised, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                    preprocessing_methods.append(('Denoised', thresh_denoised))
+                    # Single OCR call with optimal config
+                    text_ocr = pytesseract.image_to_string(thresh, lang='eng', config='--psm 6 --oem 3')
                     
-                    for method_name, processed_img in preprocessing_methods:
-                        # Use standard OCR config - fast and effective
-                        text_ocr = pytesseract.image_to_string(processed_img, lang='eng', config='--psm 6')
-                        
-                        if not name_en:
-                            # Look for person name pattern (3 capitalized words, not common header words)
-                            lines_ocr = text_ocr.split('\n')
-                            for line in lines_ocr:
-                                # Skip lines with common header words
-                                if any(word in line for word in ['Ethiopian', 'Digital', 'Card', 'FAYDA', 'COPY', 'Full Name', 'Date', 'Birth', 'Sex', 'Expiry']):
-                                    continue
-                                # Look for 3-word name pattern
-                                match = re.search(r'\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\s+([A-Z][a-z]+)\b', line)
-                                if match:
-                                    name_en = match.group().strip()
-                                    self.log(f"✓ Found English name in image {idx} using {method_name}: {name_en}")
-                                    break
+                    if not name_en:
+                        for line in text_ocr.split('\n'):
+                            line = line.strip()
+                            if not line or len(line) < 5:
+                                continue
+                            if any(word in line for word in ['Ethiopian', 'Digital', 'Card', 'FAYDA', 'COPY', 'Full Name', 'Date', 'Birth', 'Sex', 'Expiry', 'National', 'መታወቂያ']):
+                                continue
                             
-                            if name_en:
+                            # Match 3-word name pattern
+                            match3 = re.search(r'\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\s+([A-Z][a-z]+)\b', line)
+                            if match3:
+                                name_en = match3.group().strip()
+                                self.log(f"✓ Found English name: {name_en}")
                                 break
-                        
-                        if not name_am:
-                            # Try to extract Amharic text
-                            am_parts = re.findall(PATTERNS['amharic_text'], text_ocr)
-                            am_parts = [part for part in am_parts if len(part) >= 2]
-                            if len(am_parts) >= 3:
-                                name_am = ' '.join(am_parts[:3])
-                                self.log(f"✓ Found Amharic name in image {idx} using {method_name}: {name_am}")
-                        
-                        if name_am and name_en:
-                            break
+                            
+                            # Match 2-word name pattern
+                            match2 = re.search(r'\b([A-Z][a-z]{2,})\s+([A-Z][a-z]{2,})\b', line)
+                            if match2:
+                                name_en = match2.group().strip()
+                                self.log(f"✓ Found 2-word English name: {name_en}")
+                                break
+                    
+                    # Extract Amharic name (single OCR call)
+                    if not name_am:
+                        text_ocr_am = pytesseract.image_to_string(thresh, lang='amh+eng', config='--psm 6')
+                        am_parts = re.findall(PATTERNS['amharic_text'], text_ocr_am)
+                        am_parts = [part for part in am_parts if len(part) >= 2]
+                        if len(am_parts) >= 3:
+                            candidate = ' '.join(am_parts[:3])
+                            if self.validate_amharic_name(candidate):
+                                name_am = candidate
+                                self.log(f"✓ Found Amharic name: {name_am}")
                     
                     if name_am and name_en:
                         break
@@ -331,11 +416,26 @@ class FieldExtractor:
                 # Look for the last 3 consecutive Amharic words before the English name
                 if len(nearby_amharic) >= 3:
                     # Take the last 3 words
-                    name_am = ' '.join(nearby_amharic[-3:])
-                    self.log(f"✓ Found Amharic name near English name in PDF (after OCR): {name_am}")
+                    candidate = ' '.join(nearby_amharic[-3:])
+                    if self.validate_amharic_name(candidate):
+                        name_am = candidate
+                        self.log(f"✓ Found Amharic name near English name in PDF (after OCR): {name_am}")
+                elif len(nearby_amharic) >= 2 and not fallback_name_am:
+                    candidate = ' '.join(nearby_amharic)
+                    if self.validate_amharic_name(candidate):
+                        fallback_name_am = candidate
+
+        if not name_am and fallback_name_am:
+            name_am = fallback_name_am + ' ?'
+            self.log(f"⚠ Using partial Amharic name: {name_am}")
         
         if not name_am:
             self.log("✗ Amharic name not found")
+        # Use fallback if OCR failed and we have a partial name
+        if not name_en and fallback_name_en:
+            name_en = fallback_name_en
+            self.log(f"⚠ Using partial English name (with ? placeholders): {name_en}")
+
         if not name_en:
             self.log("✗ English name not found")
         
@@ -354,10 +454,13 @@ class FieldExtractor:
             'issue_date_gc': ''
         }
         
-        # Extract dates from text
+        # Extract dates from text and fix OCR errors
         dates_ddmmyyyy = re.findall(PATTERNS['date_ddmmyyyy'], text)
         dates_yyyymmdd = re.findall(PATTERNS['date_yyyymmdd'], text)
-        dates_with_month = re.findall(PATTERNS['date_with_month'], text)
+        dates_with_month_raw = re.findall(PATTERNS['date_with_month'], text)
+        
+        # Fix OCR errors in all dates with month names
+        dates_with_month = [self.fix_date_ocr_errors(date) for date in dates_with_month_raw]
         
         self.log(f"Found dd/mm/yyyy dates: {dates_ddmmyyyy}")
         self.log(f"Found yyyy/mm/dd dates: {dates_yyyymmdd}")
@@ -386,7 +489,7 @@ class FieldExtractor:
         for date_str in dates_with_month:
             year = int(date_str.split('/')[0])
             if year >= 2025:
-                dates['expiry_gc'] = date_str.replace('O0ct', 'Oct').replace('0ct', 'Oct').replace('2o', '20')
+                dates['expiry_gc'] = date_str
                 self.log(f"✓ Expiry (GC): {dates['expiry_gc']}")
                 break
         
@@ -398,54 +501,74 @@ class FieldExtractor:
                     import pytesseract
                     img = cv2.imread(img_path)
                     
-                    # Try multiple preprocessing techniques
-                    preprocessing_methods = [
-                        ('Original', img),
-                        ('Grayscale + Threshold', None),
-                        ('Grayscale + Adaptive Threshold', None)
-                    ]
+                    # Resize image if too large (speeds up OCR significantly)
+                    height, width = img.shape[:2]
+                    if width > 1500:
+                        scale = 1500 / width
+                        img = cv2.resize(img, None, fx=scale, fy=scale)
                     
-                    # Grayscale + Binary threshold
+                    # Advanced preprocessing techniques for better digit recognition
                     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                    preprocessing_methods[1] = ('Grayscale + Threshold', thresh)
                     
-                    # Adaptive threshold
-                    adaptive = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
-                    preprocessing_methods[2] = ('Grayscale + Adaptive Threshold', adaptive)
+                    preprocessing_methods = []
+                    
+                    # Method 0: Fast Pass - Original + OTSU (Try this first for speed)
+                    _, thresh_fast = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    preprocessing_methods.append(('Fast Pass (Original)', thresh_fast))
+                    
+                    # Method 1: Sharpened + OTSU threshold (Best for edges)
+                    kernel_sharpen = np.array([[-1,-1,-1], [-1,9,-1], [-1,-1,-1]])
+                    sharpened = cv2.filter2D(gray, -1, kernel_sharpen)
+                    _, thresh1 = cv2.threshold(sharpened, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    preprocessing_methods.append(('Sharpened + OTSU', thresh1))
+                    
+                    # Method 2: Contrast enhancement + OTSU (Best for faint text)
+                    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
+                    enhanced = clahe.apply(gray)
+                    _, thresh3 = cv2.threshold(enhanced, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    preprocessing_methods.append(('CLAHE + OTSU', thresh3))
+                    
+                    # Method 3: Bilateral filter + OTSU (Best for noise reduction while keeping edges)
+                    bilateral = cv2.bilateralFilter(gray, 9, 75, 75)
+                    _, thresh5 = cv2.threshold(bilateral, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    preprocessing_methods.append(('Bilateral + OTSU', thresh5))
                     
                     for method_name, processed_img in preprocessing_methods:
-                        if processed_img is None:
-                            continue
+                        # Use just the standard config for speed
+                        configs = ['--psm 6 --oem 3']
+                        
+                        for config in configs:
+                            text_ocr = pytesseract.image_to_string(processed_img, config=config)
                             
-                        text_ocr = pytesseract.image_to_string(processed_img, config='--psm 6')
-                        
-                        # Look for expiry pattern with both dates
-                        expiry_patterns = [
-                            r'(?:Expiry|expiry|EXPIRY|Date of Expiry)[^\d]*(\d{4}/\d{2}/\d{2})\s*[|\s]*(\d{4}/[A-Za-z0O]{3,4}/\d{1,2})',
-                            r'(\d{4}/\d{2}/\d{2})\s*[|\s]*(\d{4}/[A-Za-z0O]{3,4}/\d{1,2})',
-                            r'(\d{4}/\d{2}/\d{2}).*?(\d{4}/[A-Za-z]{3}/\d{2})'
-                        ]
-                        
-                        for pattern in expiry_patterns:
-                            expiry_match = re.search(pattern, text_ocr, re.IGNORECASE)
-                            if expiry_match:
-                                date1 = expiry_match.group(1)
-                                date2 = expiry_match.group(2)
-                                
-                                # Check if these are likely expiry dates (future dates from 2025+)
-                                try:
-                                    year1 = int(date1.split('/')[0])
-                                    if year1 >= 2025:  # Expiry dates should be 2025 or later
-                                        if not dates['expiry_ec']:
-                                            dates['expiry_ec'] = date1
-                                            self.log(f"✓ Found Expiry (EC) in image {idx} using {method_name}: {dates['expiry_ec']}")
-                                        if not dates['expiry_gc']:
-                                            dates['expiry_gc'] = date2
-                                            self.log(f"✓ Found Expiry (GC) in image {idx} using {method_name}: {dates['expiry_gc']}")
-                                        break
-                                except (ValueError, IndexError):
-                                    continue
+                            # Look for expiry pattern with both dates
+                            expiry_patterns = [
+                                r'(?:Expiry|expiry|EXPIRY|Date of Expiry)[^\d]*(\d{4}/\d{2}/\d{2})\s*[|\s]*(\d{4}/[A-Za-z0O]{3,4}/\d{1,2})',
+                                r'(\d{4}/\d{2}/\d{2})\s*[|\s]*(\d{4}/[A-Za-z0O]{3,4}/\d{1,2})',
+                                r'(\d{4}/\d{2}/\d{2}).*?(\d{4}/[A-Za-z]{3}/\d{2})'
+                            ]
+                            
+                            for pattern in expiry_patterns:
+                                expiry_match = re.search(pattern, text_ocr, re.IGNORECASE)
+                                if expiry_match:
+                                    date1 = expiry_match.group(1)
+                                    date2 = self.fix_date_ocr_errors(expiry_match.group(2))
+                                    
+                                    # Check if these are likely expiry dates (future dates from 2025+)
+                                    try:
+                                        year1 = int(date1.split('/')[0])
+                                        if year1 >= 2025:  # Expiry dates should be 2025 or later
+                                            if not dates['expiry_ec']:
+                                                dates['expiry_ec'] = date1
+                                                self.log(f"✓ Found Expiry (EC) in image {idx} using {method_name} + {config}: {dates['expiry_ec']}")
+                                            if not dates['expiry_gc']:
+                                                dates['expiry_gc'] = date2
+                                                self.log(f"✓ Found Expiry (GC) in image {idx} using {method_name} + {config}: {dates['expiry_gc']}")
+                                            break
+                                    except (ValueError, IndexError):
+                                        continue
+                            
+                            if dates['expiry_ec'] and dates['expiry_gc']:
+                                break
                         
                         if dates['expiry_ec'] and dates['expiry_gc']:
                             break
@@ -529,14 +652,14 @@ class FieldExtractor:
                             if dates.get('expiry_gc') and date2 == dates['expiry_gc']:
                                 is_valid = False
                                 self.log(f"  ⚠ Skipping {date2} - matches Expiry (GC)")
-                            
-                            # Verify these are not future dates (should be past or current dates)
+                                                        # Verify these are not future dates (should be past or current dates)
                             if is_valid:
                                 try:
                                     year1 = int(date1.split('/')[0])
                                     if year1 <= 2025:  # Issue dates should be current or past
                                         issue_date_ec = date1
-                                        issue_date_gc = date2
+                                        # Fix common OCR errors in month names
+                                        issue_date_gc = self.fix_date_ocr_errors(date2)
                                         self.log(f"✓ Found Issue Date (EC) in image 2 using {method_name}: {issue_date_ec}")
                                         self.log(f"✓ Found Issue Date (GC) in image 2 using {method_name}: {issue_date_gc}")
                                         break
@@ -571,54 +694,74 @@ class FieldExtractor:
                     import pytesseract
                     img = cv2.imread(img_path)
                     
-                    # Try multiple preprocessing techniques
-                    preprocessing_methods = [
-                        ('Original', img),
-                        ('Grayscale + Threshold', None),
-                        ('Grayscale + Adaptive Threshold', None)
-                    ]
+                    # Resize image if too large (speeds up OCR significantly)
+                    height, width = img.shape[:2]
+                    if width > 1500:
+                        scale = 1500 / width
+                        img = cv2.resize(img, None, fx=scale, fy=scale)
                     
-                    # Grayscale + Binary threshold
+                    # Advanced preprocessing techniques for better digit recognition
                     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                    preprocessing_methods[1] = ('Grayscale + Threshold', thresh)
                     
-                    # Adaptive threshold
-                    adaptive = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
-                    preprocessing_methods[2] = ('Grayscale + Adaptive Threshold', adaptive)
+                    preprocessing_methods = []
+                    
+                    # Method 0: Fast Pass - Original + OTSU (Try this first for speed)
+                    _, thresh_fast = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    preprocessing_methods.append(('Fast Pass (Original)', thresh_fast))
+                    
+                    # Method 1: Sharpened + OTSU threshold (Best for edges)
+                    kernel_sharpen = np.array([[-1,-1,-1], [-1,9,-1], [-1,-1,-1]])
+                    sharpened = cv2.filter2D(gray, -1, kernel_sharpen)
+                    _, thresh1 = cv2.threshold(sharpened, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    preprocessing_methods.append(('Sharpened + OTSU', thresh1))
+                    
+                    # Method 2: Contrast enhancement + OTSU (Best for faint text)
+                    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
+                    enhanced = clahe.apply(gray)
+                    _, thresh3 = cv2.threshold(enhanced, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    preprocessing_methods.append(('CLAHE + OTSU', thresh3))
+                    
+                    # Method 3: Bilateral filter + OTSU (Best for noise reduction while keeping edges)
+                    bilateral = cv2.bilateralFilter(gray, 9, 75, 75)
+                    _, thresh5 = cv2.threshold(bilateral, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    preprocessing_methods.append(('Bilateral + OTSU', thresh5))
                     
                     for method_name, processed_img in preprocessing_methods:
-                        if processed_img is None:
-                            continue
+                        # Use just the standard config for speed
+                        configs = ['--psm 6 --oem 3']
+                        
+                        for config in configs:
+                            text_ocr = pytesseract.image_to_string(processed_img, config=config)
+                        
+                            # Look for expiry pattern with both dates
+                            expiry_patterns = [
+                                r'(?:Expiry|expiry|EXPIRY|Date of Expiry)[^\d]*(\d{4}/\d{2}/\d{2})\s*[|\s]*(\d{4}/[A-Za-z0O]{3,4}/\d{1,2})',
+                                r'(\d{4}/\d{2}/\d{2})\s*[|\s]*(\d{4}/[A-Za-z0O]{3,4}/\d{1,2})',
+                                r'(\d{4}/\d{2}/\d{2}).*?(\d{4}/[A-Za-z]{3}/\d{2})'
+                            ]
                             
-                        text_ocr = pytesseract.image_to_string(processed_img, config='--psm 6')
-                        
-                        # Look for expiry pattern with both dates
-                        expiry_patterns = [
-                            r'(?:Expiry|expiry|EXPIRY|Date of Expiry)[^\d]*(\d{4}/\d{2}/\d{2})\s*[|\s]*(\d{4}/[A-Za-z0O]{3,4}/\d{1,2})',
-                            r'(\d{4}/\d{2}/\d{2})\s*[|\s]*(\d{4}/[A-Za-z0O]{3,4}/\d{1,2})',
-                            r'(\d{4}/\d{2}/\d{2}).*?(\d{4}/[A-Za-z]{3}/\d{2})'
-                        ]
-                        
-                        for pattern in expiry_patterns:
-                            expiry_match = re.search(pattern, text_ocr, re.IGNORECASE)
-                            if expiry_match:
-                                date1 = expiry_match.group(1)
-                                date2 = expiry_match.group(2)
-                                
-                                # Check if these are likely expiry dates (future dates from 2025+)
-                                try:
-                                    year1 = int(date1.split('/')[0])
-                                    if year1 >= 2025:  # Expiry dates should be 2025 or later
-                                        if not dates['expiry_ec']:
-                                            dates['expiry_ec'] = date1
-                                            self.log(f"✓ Found Expiry (EC) in image {idx} using {method_name}: {dates['expiry_ec']}")
-                                        if not dates['expiry_gc']:
-                                            dates['expiry_gc'] = date2
-                                            self.log(f"✓ Found Expiry (GC) in image {idx} using {method_name}: {dates['expiry_gc']}")
-                                        break
-                                except (ValueError, IndexError):
-                                    continue
+                            for pattern in expiry_patterns:
+                                expiry_match = re.search(pattern, text_ocr, re.IGNORECASE)
+                                if expiry_match:
+                                    date1 = expiry_match.group(1)
+                                    date2 = self.fix_date_ocr_errors(expiry_match.group(2))
+                                    
+                                    # Check if these are likely expiry dates (future dates from 2025+)
+                                    try:
+                                        year1 = int(date1.split('/')[0])
+                                        if year1 >= 2025:  # Expiry dates should be 2025 or later
+                                            if not dates['expiry_ec']:
+                                                dates['expiry_ec'] = date1
+                                                self.log(f"✓ Found Expiry (EC) in image {idx} using {method_name} + {config}: {dates['expiry_ec']}")
+                                            if not dates['expiry_gc']:
+                                                dates['expiry_gc'] = date2
+                                                self.log(f"✓ Found Expiry (GC) in image {idx} using {method_name} + {config}: {dates['expiry_gc']}")
+                                            break
+                                    except (ValueError, IndexError):
+                                        continue
+                            
+                            if dates['expiry_ec'] and dates['expiry_gc']:
+                                break
                         
                         if dates['expiry_ec'] and dates['expiry_gc']:
                             break
@@ -734,63 +877,195 @@ class FieldExtractor:
         return address_am, address_en
     
     def extract_fin(self, text, images=None, phone='', id_number=''):
-        """Extract FIN number - 12 digits, avoid phone/ID contamination"""
+        """Extract FIN - take any 12-digit number that's not phone/ID"""
         self.log("--- Extracting FIN number ---")
         
-        # Clean phone and ID for comparison
         clean_phone = ''.join(filter(str.isdigit, phone)) if phone else ''
         clean_id = ''.join(filter(str.isdigit, id_number)) if id_number else ''
         
-        def is_valid_fin(num):
-            """Check if a number is a valid FIN (not phone/ID/date)"""
-            if not num or len(num) != 12:
-                return False
-            if clean_phone and num == clean_phone:
-                return False
-            if clean_id and num in clean_id:
-                return False
-            # Skip if it looks like a date (starts with 19xx, 20xx)
-            if num.startswith(('19', '20')):
-                return False
-            return True
-        
-        # Find all 12-digit numbers in text, skip dates
+        # Find all 12-digit numbers in text (same approach as phone/ID)
         all_12_digit = re.findall(r'\d{12}', text)
         for num in all_12_digit:
-            if is_valid_fin(num):
-                self.log(f"✓ Found FIN in PDF text: {num}")
-                return num
+            if clean_phone and num == clean_phone:
+                continue
+            if clean_id and num in clean_id:
+                continue
+            self.log(f"✓ Found FIN: {num}")
+            return num
         
-        # Try OCR on images - use only reliable extraction methods
+        # Also try finding FIN patterns in text like phone extraction
+        all_numbers = re.findall(r'\d+', text)
+        for i, num in enumerate(all_numbers):
+            if len(num) == 10 and (num.startswith('09') or num.startswith('07')):
+                # Found phone, look for 12-digit FIN nearby
+                nearby_nums = all_numbers[max(0, i-5):i+5]
+                for nearby in nearby_nums:
+                    if len(nearby) == 12 and nearby != num:
+                        if clean_phone and nearby == clean_phone:
+                            continue
+                        if clean_id and nearby in clean_id:
+                            continue
+                        self.log(f"✓ Found FIN near phone in text: {nearby}")
+                        return nearby
+        
+        # Try OCR on images
         if images:
             for idx, img_path in enumerate(images):
                 try:
                     import pytesseract
                     img = cv2.imread(img_path)
+                    
+                    # Fast preprocessing focused on fixing 7 vs 3 issue
+                    # Resize image if too large (speeds up OCR significantly)
+                    height, width = img.shape[:2]
+                    if width > 1500:
+                        scale = 1500 / width
+                        img = cv2.resize(img, None, fx=scale, fy=scale)
+                        
                     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
                     
-                    # Try digits-only OCR for best FIN extraction
-                    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 1))
-                    processed = cv2.dilate(thresh, kernel, iterations=1)
-                    text_ocr = pytesseract.image_to_string(processed, config='--psm 6 digits')
-                    ocr_numbers = re.findall(r'\d+', text_ocr)
+                    methods = []
                     
-                    # Strategy 1: Exact 12-digit match - most reliable
+                    # Method 1: Standard threshold (Fastest)
+                    _, thresh1 = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    methods.append(('standard', thresh1))
+                    
+                    # Method 2: Higher threshold to make digits thicker (fixes thin 7s read as 3s)
+                    # This is CRITICAL for the specific issue user reported
+                    _, thresh2 = cv2.threshold(gray, 120, 255, cv2.THRESH_BINARY)
+                    methods.append(('high_thresh', thresh2))
+                    
+                    # Method 3: Slight dilation to thicken digits
+                    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
+                    thresh3 = cv2.dilate(thresh1, kernel, iterations=1)
+                    methods.append(('dilated', thresh3))
+                    
+                    all_results = []
+                    for method_name, processed in methods:
+                        # Use standard config first - it's fastest and usually works
+                        text_ocr = pytesseract.image_to_string(processed, config='--psm 6 -c tessedit_char_whitelist=0123456789')
+                        ocr_numbers = re.findall(r'\d+', text_ocr)
+                        all_results.append((method_name, ocr_numbers))
+                    
+                    # Try to find FIN in any of the methods
+                    fin_candidates = []
+                    
+                    for method_name, ocr_numbers in all_results:
+                        # Look for 12-digit numbers first
+                        for num in ocr_numbers:
+                            if len(num) == 12:
+                                if clean_phone and num == clean_phone:
+                                    continue
+                                if clean_id and num in clean_id:
+                                    continue
+                                
+                                # VALIDATION: Check if it looks like a date (e.g. 030319641971)
+                                # If it starts with 01-31 and month 01-12 and year 19xx/20xx
+                                try:
+                                    # Check first 8 digits as potential date DDMMYYYY
+                                    d = int(num[0:2])
+                                    m = int(num[2:4])
+                                    y = int(num[4:8])
+                                    if 1 <= d <= 31 and 1 <= m <= 12 and (1900 <= y <= 2100):
+                                        self.log(f"  ⚠ Skipping date-like string: {num}")
+                                        continue
+                                except ValueError:
+                                    pass
+                                    
+                                fin_candidates.append((method_name, num, 'direct_12_digit'))
+                        
+                        # Look for phone + FIN pattern
+                        for i, num in enumerate(ocr_numbers):
+                            if len(num) == 10 and (num.startswith('09') or num.startswith('07')):
+                                # Check before phone (exact 3 consecutive 4-digit numbers)
+                                if i >= 3:
+                                    prev_3 = ocr_numbers[i-3:i]
+                                    if len(prev_3) == 3 and all(len(n) == 4 for n in prev_3):
+                                        combined = prev_3[0] + prev_3[1] + prev_3[2]
+                                        fin_candidates.append((method_name, combined, 'before_phone_exact'))
+                                
+                                # Check after phone
+                                after = ocr_numbers[i+1:]
+                                four_digit_after = [n for n in after if len(n) == 4]
+                                if len(four_digit_after) >= 3:
+                                    combined = four_digit_after[0] + four_digit_after[1] + four_digit_after[2]
+                                    fin_candidates.append((method_name, combined, 'after_phone'))
+                    
+                    # Check all candidates for 7 vs 3 correction
+                    corrected_candidates = []
+                    for method_name, fin_number, pattern_type in fin_candidates:
+                        # If standard method shows 3 at start, check if other methods show 7
+                        if method_name == 'standard' and fin_number.startswith('3'):
+                            # Look for same FIN in other methods but starting with 7
+                            expected_with_7 = '7' + fin_number[1:]
+                            for other_method, other_numbers in all_results:
+                                if other_method != 'standard':
+                                    for num in other_numbers:
+                                        if len(num) == 12 and num == expected_with_7:
+                                            self.log(f"  ⚠ Correcting FIN: {fin_number} -> {expected_with_7} (using {other_method})")
+                                            corrected_candidates.append((other_method, expected_with_7, pattern_type))
+                                            break
+                            if not corrected_candidates:
+                                corrected_candidates.append((method_name, fin_number, pattern_type))
+                        else:
+                            corrected_candidates.append((method_name, fin_number, pattern_type))
+                    
+                    # Prioritize candidates: direct 12-digit > before_phone_exact > after_phone
+                    priority_order = ['direct_12_digit', 'before_phone_exact', 'after_phone']
+                    
+                    for priority in priority_order:
+                        for method_name, fin_number, pattern_type in corrected_candidates:
+                            if pattern_type == priority:
+                                self.log(f"  Image {idx} (best: {method_name}): found FIN {fin_number}")
+                                self.log(f"✓ Found FIN in image {idx}: {fin_number}")
+                                return fin_number
+                    
+                    # Use standard method for logging if no FIN found
+                    method_name, ocr_numbers = all_results[0]
+                    
+                    self.log(f"  Image {idx} (best: {method_name}): {ocr_numbers}")
+                    for m_name, m_results in all_results:
+                        if m_name != method_name:
+                            self.log(f"    {m_name}: {m_results}")
+                    
+                    # Look for 12-digit numbers
                     for num in ocr_numbers:
-                        if is_valid_fin(num):
-                            self.log(f"✓ Found FIN: {num}")
+                        if len(num) == 12:
+                            if clean_phone and num == clean_phone:
+                                continue
+                            if clean_id and num in clean_id:
+                                continue
+                            self.log(f"✓ Found FIN in image {idx}: {num}")
                             return num
                     
-                    # Strategy 2: Three consecutive 4-digit numbers - also very reliable
-                    four_digit_nums = [n for n in ocr_numbers if len(n) == 4]
-                    if len(four_digit_nums) >= 3:
-                        for i in range(len(four_digit_nums) - 2):
-                            combined = four_digit_nums[i] + four_digit_nums[i+1] + four_digit_nums[i+2]
-                            if is_valid_fin(combined):
-                                self.log(f"✓ Found FIN (4+4+4): {combined}")
+                    # Look for FIN pattern: 3 four-digit numbers before OR after a 10-digit phone number
+                    for i, num in enumerate(ocr_numbers):
+                        if len(num) == 10 and (num.startswith('09') or num.startswith('07')):
+                            # Found phone, look for exactly 3 consecutive 4-digit numbers right before it
+                            if i >= 3:
+                                # Check if the 3 numbers immediately before phone are all 4-digit
+                                prev_3 = ocr_numbers[i-3:i]
+                                if len(prev_3) == 3 and all(len(n) == 4 for n in prev_3):
+                                    combined = prev_3[0] + prev_3[1] + prev_3[2]
+                                    self.log(f"✓ Found FIN before phone in image {idx}: {combined}")
+                                    return combined
+                            
+                            # Fallback: look for any 3 four-digit numbers before phone
+                            before = ocr_numbers[:i]
+                            four_digit_before = [n for n in before if len(n) == 4]
+                            if len(four_digit_before) >= 3:
+                                combined = four_digit_before[-3] + four_digit_before[-2] + four_digit_before[-1]
+                                self.log(f"✓ Found FIN before phone (fallback) in image {idx}: {combined}")
                                 return combined
-                
+                            
+                            # If not found before, look AFTER the phone
+                            after = ocr_numbers[i+1:]
+                            four_digit_after = [n for n in after if len(n) == 4]
+                            if len(four_digit_after) >= 3:
+                                combined = four_digit_after[0] + four_digit_after[1] + four_digit_after[2]
+                                self.log(f"✓ Found FIN after phone in image {idx}: {combined}")
+                                return combined
+                            
                 except Exception as e:
                     self.log(f"⚠ OCR failed on image {idx}: {e}")
         

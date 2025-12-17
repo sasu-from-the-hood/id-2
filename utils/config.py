@@ -78,7 +78,7 @@ PATTERNS = {
     ],
     'date_ddmmyyyy': r'\d{2}/\d{2}/\d{4}',
     'date_yyyymmdd': r'\d{4}/\d{2}/\d{2}',
-    'date_with_month': r'\d{4}/[A-Za-z]{3,4}/\d{1,2}',
+    'date_with_month': r'\d{4}/[A-Za-z0Nw]{3,4}/\d{1,2}',
     'fin': [
         r'\d{4}\s*\d{4}\s*\d{4}',
         r'\d{12}'

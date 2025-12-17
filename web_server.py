@@ -132,18 +132,29 @@ def home():
                 result.className = '';
                 result.textContent = `⏳ Uploading ${selectedFiles.length} file(s)...`;
                 let success = 0, failed = 0;
-                for (let i = 0; i < selectedFiles.length; i++) {
+                
+                const uploadFileWithRetry = async (file, retries = 3) => {
                     const formData = new FormData();
-                    formData.append('file', selectedFiles[i]);
-                    try {
-                        result.textContent = `⏳ Uploading ${i+1}/${selectedFiles.length}: ${selectedFiles[i].name}`;
-                        const response = await fetch('/upload', { method: 'POST', body: formData });
-                        const data = await response.json();
-                        if (data.success) success++;
-                        else failed++;
-                    } catch (error) {
-                        failed++;
+                    formData.append('file', file);
+                    for (let i = 0; i < retries; i++) {
+                        try {
+                            const response = await fetch('/upload', { method: 'POST', body: formData });
+                            if (response.ok) return true;
+                        } catch (e) {
+                            console.log(`Retry ${i+1}/${retries} for ${file.name}`);
+                            await new Promise(r => setTimeout(r, 1000)); // Wait 1s
+                        }
                     }
+                    return false;
+                };
+
+                for (let i = 0; i < selectedFiles.length; i++) {
+                     result.textContent = `⏳ Uploading ${i+1}/${selectedFiles.length}: ${selectedFiles[i].name}`;
+                     if (await uploadFileWithRetry(selectedFiles[i])) {
+                         success++;
+                     } else {
+                         failed++;
+                     }
                 }
                 uploadBtn.disabled = false;
                 result.className = failed === 0 ? 'success' : 'error';
@@ -175,13 +186,17 @@ def process_queue():
                 # Create unique filenames
                 name_clean = name.replace(' ', '_')
                 timestamp = time.strftime('%Y%m%d_%H%M%S')
-                front_path = f"{name_clean}_front_{timestamp}.png"
-                back_path = f"{name_clean}_back_{timestamp}.png"
+                front_path = f"{name_clean}_front_{timestamp}.tiff"
+                back_path = f"{name_clean}_back_{timestamp}.tiff"
                 
                 front_template = get_resource_path("data/photo_2025-11-11_21-48-06.jpg")
                 back_template = get_resource_path("data/photo_2025-11-11_21-47-57.jpg")
                 
-                gen.generate_front(front_template, "extracted_photo.jpg", data, front_path)
+                # Use unique photo path from data with fallback
+                photo_file = data.get('_photo_path') or 'extracted_photo.png'
+                if not photo_file or not os.path.exists(photo_file):
+                    photo_file = 'extracted_photo.png'
+                gen.generate_front(front_template, photo_file, data, front_path)
                 qr_data = f"ID:{data['id_number']},Name:{data['name_en']},DOB:{data['dob']}"
                 gen.generate_back(back_template, qr_data, data, back_path)
                 update_ui(data, front_path, back_path)
@@ -304,7 +319,7 @@ class DataViewerUI:
         # Buttons below table
         btn_frame = ttk.Frame(left_frame)
         btn_frame.pack(pady=10)
-        ttk.Button(btn_frame, text="Download Selected (PNG)", command=self.download_selected).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Download Selected (TIFF)", command=self.download_selected).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="Select All", command=self.select_all).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="Deselect All", command=self.deselect_all).pack(side=tk.LEFT, padx=5)
         
@@ -342,7 +357,11 @@ class DataViewerUI:
         self.show_toast(f"✓ Folder created: {path}", "success")
     
     def show_toast(self, message, type="info", persistent=False):
-        if self.toast_label:
+        # Thread-safe UI update
+        self.root.after(0, lambda: self._show_toast_safe(message, type, persistent))
+
+    def _show_toast_safe(self, message, type, persistent):
+        if hasattr(self, 'toast_label') and self.toast_label:
             try:
                 self.toast_label.destroy()
             except:
@@ -355,9 +374,13 @@ class DataViewerUI:
         
         # Only auto-dismiss if not persistent
         if not persistent:
-            self.root.after(3000, lambda: self.toast_label.destroy() if self.toast_label else None)
+            self.root.after(3000, lambda: self.toast_label.destroy() if hasattr(self, 'toast_label') and self.toast_label else None)
     
     def update_data(self, data, front_path, back_path):
+        # Thread-safe UI update
+        self.root.after(0, lambda: self._update_data_safe(data, front_path, back_path))
+
+    def _update_data_safe(self, data, front_path, back_path):
         name = data.get('name_en', 'Unknown')
         timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
         key = f"{name}_{int(time.time())}"
@@ -505,11 +528,11 @@ class DataViewerUI:
             
             # Ethiopian ID card dimensions at 300 DPI (ISO/IEC 7810 ID-1 standard: 85.6mm × 53.98mm)
             CARD_WIDTH = 1012  # 85.6mm at 300 DPI
-            CARD_HEIGHT = 638  # 53.98mm at 300 DPI
+            CARD_HEIGHT = 675  # 53.98mm at 300 DPI
             
             # Gaps at 300 DPI
             GAP_FRONT_BACK = 40  # 2.5mm gap between front and back (side by side)
-            GAP_BETWEEN_CARDS = 40  # 10mm gap between different cards (vertically)
+            GAP_BETWEEN_CARDS = 20  # 10mm gap between different cards (vertically)
             
             CARDS_PER_PAGE = 5  # 5 card pairs per A4 page
             
@@ -534,7 +557,7 @@ class DataViewerUI:
                 current_page = Image.new('RGB', (A4_WIDTH, A4_HEIGHT), 'white')
                 page_cards = card_pairs[page_idx:page_idx + CARDS_PER_PAGE]
                 
-                current_y = 50  # 10-pixel top margin
+                current_y = 30  # 40-pixel top margin
                 
                 for front_path, back_path in page_cards:
                     if not os.path.exists(front_path) or not os.path.exists(back_path):
@@ -555,11 +578,15 @@ class DataViewerUI:
                     # Center the pair horizontally on A4
                     x_offset = (A4_WIDTH - pair_width) // 2
                     
-                    # Place front card (left)
-                    current_page.paste(front_card, (x_offset, current_y))
+                    # Mirror (flip) the cards for printing
+                    front_card = front_card.transpose(Image.FLIP_LEFT_RIGHT)
+                    back_card = back_card.transpose(Image.FLIP_LEFT_RIGHT)
+
+                    # Place back card (left)
+                    current_page.paste(back_card, (x_offset, current_y))
                     
-                    # Place back card (right, next to front)
-                    current_page.paste(back_card, (x_offset + CARD_WIDTH + GAP_FRONT_BACK, current_y))
+                    # Place front card (right, next to back)
+                    current_page.paste(front_card, (x_offset + CARD_WIDTH + GAP_FRONT_BACK, current_y))
                     
                     # Move down for next card pair
                     current_y += CARD_HEIGHT + GAP_BETWEEN_CARDS
@@ -571,13 +598,13 @@ class DataViewerUI:
             timestamp = time.strftime('%Y%m%d_%H%M%S')
             
             if len(pages) == 1:
-                output_path = os.path.join('selected_download', f'batch_export_{timestamp}.png')
-                pages[0].save(output_path, dpi=(300, 300))
+                output_path = os.path.join('selected_download', f'batch_export_{timestamp}.tiff')
+                pages[0].save(output_path, format="TIFF", dpi=(300, 300))
                 self.show_toast(f"✓ Exported {len(card_pairs)} card(s) to: {output_path}", "success")
             else:
                 for idx, page in enumerate(pages):
-                    output_path = os.path.join('selected_download', f'batch_export_{timestamp}_page{idx+1}.png')
-                    page.save(output_path, dpi=(300, 300))
+                    output_path = os.path.join('selected_download', f'batch_export_{timestamp}_page{idx+1}.tiff')
+                    page.save(output_path, format="TIFF", dpi=(300, 300))
                 self.show_toast(f"✓ Exported {len(card_pairs)} card(s) across {len(pages)} pages", "success")
         except Exception as e:
             self.show_toast(f"Error: {str(e)}", "error")
